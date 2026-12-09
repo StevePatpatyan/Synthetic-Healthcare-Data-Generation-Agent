@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Synthetic Patient Generator</title>
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="static/style.css">
 </head>
 <body>
 
@@ -77,9 +77,34 @@
     </div>
     <div id="session-list" style="margin-top:6px"></div>
     <div id="session-badge" style="display:none;margin-top:8px;font-size:11px;color:#0f6e56;padding:4px 8px;background:#e8f5f1;border-radius:6px"></div>
+
+    <div class="sidebar-divider"></div>
+    <h3>Export and share</h3>
+    <button class="preset-btn" onclick="downloadSessionCsv()">
+      <strong>Download CSV</strong>
+      <span>Every patient generated in this session</span>
+    </button>
+    <button class="preset-btn" onclick="shareSession()">
+      <strong>Share session</strong>
+      <span>Create a read-only link</span>
+    </button>
+    <div id="share-box" style="display:none;margin-top:6px">
+      <div class="share-row">
+        <input id="share-link" type="text" readonly onclick="this.select()" />
+        <button class="small-btn" onclick="copyShareLink()">Copy</button>
+      </div>
+      <button class="link-btn" onclick="stopSharing()">Stop sharing (revoke link)</button>
+    </div>
   </div>
 
   <div class="chat-area">
+    <div class="shared-banner" id="shared-banner" style="display:none">
+      <span id="shared-banner-text"></span>
+      <span class="banner-actions">
+        <button class="csv-btn" onclick="downloadSessionCsv()">Download CSV</button>
+        <button class="csv-btn" onclick="startOwnSession()">Start my own session</button>
+      </span>
+    </div>
     <div class="messages" id="messages">
       <!-- welcome -->
       <div class="msg">
@@ -104,7 +129,8 @@
     </div>
   </div>
 </div>
+<div id="toast" class="toast"></div>
 
-<script src="agent_ui.js"></script>
+<script src="static/agent_ui.js"></script>
 </body>
 </html>

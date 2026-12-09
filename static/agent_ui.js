@@ -1,8 +1,15 @@
 let currentSessionId = null;   // active session UUID
 let history = [];              // local copy for rendering new batches only
 let isLoading = false;
+let SHARED_TOKEN = null;       // set when the page was opened from a share link (read-only)
 
 const API_URL = () => document.getElementById('api-url').value.replace(/\/$/, '');
+
+// When served by the API (http://host:8000/) talk to that same server by default
+if (location.protocol.startsWith('http')) {
+  document.getElementById('api-url').value = location.origin;
+}
+
 
 // health check
 async function checkHealth() {
@@ -77,12 +84,71 @@ function formatText(text) {
     .replace(/\n/g, '<br>');
 }
 
-function renderTable(patients) {
+// ---- CSV helpers (same column layout as the server's session CSV but minus "batch") ----
+function csvCell(v) {
+  const s = String(v === undefined || v === null ? '' : v);
+  return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+
+function conditionCells(params) {
+  const p = params || {};
+  const flags = p.elix_flags || {};
+  return [
+    p.age === undefined ? '' : p.age,
+    p.gender_male === undefined ? '' : (p.gender_male ? 'M' : 'F'),
+    p.careunit || '', p.los_bucket || '', p.ccs_group || '',
+    Object.keys(flags).filter(k => flags[k]).sort().join(';'),
+  ];
+}
+
+function patientsToCsv(patients, params) {
+  const labs = Object.keys(patients[0]);
+  const rows = [['patient', 'age', 'gender', 'careunit', 'los_bucket', 'ccs_group', 'comorbidities', ...labs, 'synthetic']];
+  patients.forEach((p, i) => rows.push([i + 1, ...conditionCells(params), ...labs.map(l => p[l]), 'true']));
+  return rows.map(r => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
+}
+
+function downloadBlob(blob, filename) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+let _toastTimer = null;
+function showToast(msg, isErr) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.className = 'toast show' + (isErr ? ' err' : '');
+  clearTimeout(_toastTimer);
+  _toastTimer = setTimeout(() => { t.className = 'toast'; }, 4000);
+}
+
+
+function renderTable(patients, params) {
   if (!patients.length) return document.createTextNode('No data.');
   const labs = Object.keys(patients[0]);
 
   const wrap = document.createElement('div');
   wrap.className = 'data-table-wrap';
+
+  // per-table CSV download
+  const bar = document.createElement('div');
+  bar.className = 'table-bar';
+  const csvBtn = document.createElement('button');
+  csvBtn.type = 'button';
+  csvBtn.className = 'csv-btn';
+  csvBtn.textContent = 'Download CSV';
+  csvBtn.onclick = () => {
+    downloadBlob(new Blob([patientsToCsv(patients, params)], { type: 'text/csv' }), 'synthetic_patients.csv');
+    showToast('CSV downloaded.');
+  };
+  bar.appendChild(csvBtn);
+  wrap.appendChild(bar);
+
 
   const tbl = document.createElement('table');
   tbl.className = 'lab-table';
@@ -137,7 +203,7 @@ function removeTyping() {
 }
 
 async function sendMessage() {
-  if (isLoading) return;
+  if (isLoading || SHARED_TOKEN) return;
   const input = document.getElementById('user-input');
   const text = input.value.trim();
   if (!text) return;
@@ -162,8 +228,12 @@ async function sendMessage() {
     removeTyping();
 
     if (!res.ok) {
-      const err = await res.text();
-      addMessage('assistant', `Error ${res.status}: ${err}`);
+      let detail = await res.text();
+      try { 
+        const d = JSON.parse(detail).detail; 
+        detail = typeof d === 'string' ? d : JSON.stringify(d); 
+      } catch {}
+      addMessage('assistant', `Error ${res.status}: ${detail}`);
     } else {
       const data = await res.json();
       currentSessionId = data.session_id;
@@ -205,7 +275,7 @@ async function sendMessage() {
               (batch.label ? `: ${batch.label}` : '');
             bubble.appendChild(label);
           }
-          bubble.appendChild(renderTable(batch.patients));
+          bubble.appendChild(renderTable(batch.patients, batch.params));
         });
 
         // claude's text response below the tables
@@ -247,7 +317,7 @@ function extractAllPatientBatches(messages) {
           if (inp.careunit)  parts.push(inp.careunit);
           if (inp.ccs_group) parts.push(inp.ccs_group);
           if (inp.age)       parts.push(`age ${inp.age}`);
-          toolInputs[block.id] = parts.join(', ');
+          toolInputs[block.id] = { label: parts.join(', '), params: inp };
         }
       }
     }
@@ -263,7 +333,8 @@ function extractAllPatientBatches(messages) {
             if (parsed.status === 'success' && parsed.patients && parsed.patients.length > 0) {
               batches.push({
                 patients: parsed.patients,
-                label: toolInputs[block.tool_use_id] || '',
+                label: (toolInputs[block.tool_use_id] || {}).label || '',
+                params: (toolInputs[block.tool_use_id] || {}).params || null,
               });
             }
           } catch {}
@@ -281,6 +352,7 @@ function newSession() {
   document.getElementById('messages').innerHTML = '';
   document.getElementById('session-badge').style.display = 'none';
   document.getElementById('session-list').innerHTML = '';
+  showShareBox(null);
   addMessage('assistant', 'Started a new session. What patient profile would you like to generate?');
 }
 
@@ -298,9 +370,25 @@ async function loadSessions() {
     data.sessions
       .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
       .forEach(s => {
+        // built with textContent, not innerHTML now
+        //  labels are user-typed text
         const btn = document.createElement('button');
         btn.className = 'preset-btn';
-        btn.innerHTML = `<strong style="font-size:11px;color:#185fa5">#${s.short_id}</strong> <span style="float:right;color:#aaa">${s.turns} turns</span><span style="display:block;font-size:11px;margin-top:2px">${s.label}</span><span style="font-size:10px;color:#aaa">${s.updated_at}</span>`;
+        const top = document.createElement('div');
+        const sid = document.createElement('strong');
+        sid.style.cssText = 'font-size:11px;color:#185fa5';
+        sid.textContent = '#' + s.short_id;
+        const meta = document.createElement('span');
+        meta.style.cssText = 'float:right;color:#aaa';
+        meta.textContent = s.turns + ' turns' + (s.shared ? ' - shared' : '');
+        top.append(sid, meta);
+        const lab = document.createElement('span');
+        lab.style.cssText = 'display:block;font-size:11px;margin-top:2px';
+        lab.textContent = s.label;
+        const when = document.createElement('span');
+        when.style.cssText = 'font-size:10px;color:#aaa';
+        when.textContent = s.updated_at;
+        btn.append(top, lab, when);
         btn.onclick = () => resumeSession(s.session_id);
         container.appendChild(btn);
       });
@@ -317,58 +405,180 @@ async function resumeSessionFromInput() {
   await resumeSession(val);
 }
 
+// render a stored message history
+// used by Resume and by shared links
+function renderHistory(messages) {
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (msg.role === 'user' && typeof msg.content === 'string') {
+      addMessage('user', msg.content);
+    } else if (msg.role === 'assistant') {
+      // Tool results live in the NEXT message; pass both so batches get their params.
+      const nextMsg = messages[i + 1];
+      const batches = extractAllPatientBatches(nextMsg ? [msg, nextMsg] : [msg]);
+      const text = Array.isArray(msg.content)
+        ? msg.content.filter(b => b.type === 'text').map(b => b.text).join('')
+        : (msg.content || '');
+      if (batches.length || text) {
+        const bubble = addMessage('assistant', '', null);
+        if (batches.length) {
+          const ind = document.createElement('div');
+          ind.className = 'tool-indicator';
+          ind.style.animation = 'none';
+          ind.textContent = `${batches.reduce((n, b) => n + b.patients.length, 0)} synthetic patient records`;
+          bubble.appendChild(ind);
+          batches.forEach(b => bubble.appendChild(renderTable(b.patients, b.params)));
+        }
+        if (text) {
+          const p = document.createElement('p');
+          p.innerHTML = formatText(text);
+          p.style.marginTop = '8px';
+          bubble.appendChild(p);
+        }
+      }
+    }
+  }
+}
+
+
 async function resumeSession(session_id) {
   document.getElementById('session-list').innerHTML = '';
   try {
-    const res = await fetch(API_URL() + '/sessions/' + session_id);
+    const res = await fetch(API_URL() + '/sessions/' + encodeURIComponent(session_id));
     if (!res.ok) { addMessage('assistant', 'Session not found.'); return; }
     const data = await res.json();
     currentSessionId = data.session_id;
     history = data.messages;
 
-    // clear and re-render conversation
-    const msgs = document.getElementById('messages');
-    msgs.innerHTML = '';
-    addMessage('assistant', `Resumed session #${data.short_id}: "${data.label}" (${data.turns} turns, last active ${data.updated_at})`);
+    document.getElementById('messages').innerHTML = '';
+    addMessage('assistant', `Resumed session #${data.short_id}: "${data.label || '(no label)'}" (${data.turns} turns, last active ${data.updated_at})`);
+    renderHistory(data.messages);
 
-    // replay each user/assistant text turn visually
-    let i = 0;
-    while (i < data.messages.length) {
-      const msg = data.messages[i];
-      if (msg.role === 'user' && typeof msg.content === 'string') {
-        addMessage('user', msg.content);
-      } else if (msg.role === 'assistant') {
-        // check if next user message has tool results
-        const nextMsg = data.messages[i + 1];
-        const batches = nextMsg ? extractAllPatientBatches([nextMsg]) : [];
-        const text = Array.isArray(msg.content)
-          ? msg.content.filter(b => b.type === 'text').map(b => b.text).join('')
-          : (msg.content || '');
-        if (batches.length || text) {
-          const bubble = addMessage('assistant', '', null);
-          if (batches.length) {
-            const ind = document.createElement('div');
-            ind.className = 'tool-indicator'; ind.style.animation = 'none';
-            ind.textContent = `${batches.reduce((s,b)=>s+b.patients.length,0)} synthetic patient records`;
-            bubble.appendChild(ind);
-            batches.forEach(b => bubble.appendChild(renderTable(b.patients)));
-          }
-          if (text) {
-            const p = document.createElement('p');
-            p.innerHTML = formatText(text);
-            p.style.marginTop = '8px';
-            bubble.appendChild(p);
-          }
-        }
-      }
-      i++;
-    }
-
-    // show session badge
-    const badge = document.getElementById('session-badge');
-    badge.style.display = 'block';
-    badge.textContent = 'Active: #' + data.session_id;
-  } catch(e) {
+    showShareBox(data.share_token);
+  } catch (e) {
     addMessage('assistant', 'Failed to load session: ' + e.message);
   }
 }
+
+
+// ---------------------------------------------------------------------------
+// CSV export (whole session from the server)
+// ---------------------------------------------------------------------------
+async function downloadSessionCsv() {
+  let path, name;
+  if (SHARED_TOKEN) {
+    path = '/shared/' + encodeURIComponent(SHARED_TOKEN) + '/export.csv';
+    name = 'cvae_shared_' + SHARED_TOKEN.slice(0, 6) + '.csv';
+  } else if (currentSessionId) {
+    path = '/sessions/' + encodeURIComponent(currentSessionId) + '/export.csv';
+    name = 'cvae_session_' + currentSessionId.slice(-8).toUpperCase() + '.csv';
+  } else {
+    showToast('Nothing to export yet. Generate some patients first.', true);
+    return;
+  }
+  try {
+    const res = await fetch(API_URL() + path);
+    if (!res.ok) {
+      let msg = 'Export failed (' + res.status + ')';
+      try { msg = (await res.json()).detail || msg; } catch {}
+      showToast(msg, true);
+      return;
+    }
+    downloadBlob(await res.blob(), name);
+    showToast('CSV downloaded.');
+  } catch (e) {
+    showToast('Export failed: ' + e.message, true);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Sharing (owner side)
+// ---------------------------------------------------------------------------
+function shareLinkFor(token) { return API_URL() + '/#share=' + token; }
+
+function showShareBox(token) {
+  const box = document.getElementById('share-box');
+  if (token) {
+    document.getElementById('share-link').value = shareLinkFor(token);
+    box.style.display = 'block';
+  } else {
+    box.style.display = 'none';
+  }
+}
+
+async function shareSession() {
+  if (!currentSessionId) { showToast('Send a message first. There is nothing to share yet.', true); return; }
+  try {
+    const res = await fetch(API_URL() + '/sessions/' + encodeURIComponent(currentSessionId) + '/share', { method: 'POST' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    showShareBox(data.share_token);
+    if (/localhost|127\.0\.0\.1/.test(API_URL())) {
+      showToast('Link created, but "localhost" only works on this machine. Run the server on a reachable address to share it.', true);
+    } else {
+      showToast('Read-only link created.');
+    }
+  } catch (e) {
+    showToast('Could not create link: ' + e.message, true);
+  }
+}
+
+async function stopSharing() {
+  if (!currentSessionId) return;
+  try {
+    const res = await fetch(API_URL() + '/sessions/' + encodeURIComponent(currentSessionId) + '/share', { method: 'DELETE' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    showShareBox(null);
+    showToast('Link revoked. The old link no longer works.');
+  } catch (e) {
+    showToast('Could not revoke link: ' + e.message, true);
+  }
+}
+
+async function copyShareLink() {
+  const input = document.getElementById('share-link');
+  try {
+    await navigator.clipboard.writeText(input.value);
+    showToast('Link copied.');
+  } catch {
+    input.select();
+    const ok = document.execCommand && document.execCommand('copy');
+    showToast(ok ? 'Link copied.' : 'Press Ctrl+C to copy the selected link.', !ok);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Sharing (viewer side)
+// page opened from  http://host:8000/#share=TOKEN
+// ---------------------------------------------------------------------------
+async function openSharedView(token) {
+  SHARED_TOKEN = token;
+  document.body.classList.add('readonly');
+  const banner = document.getElementById('shared-banner');
+  const bannerText = document.getElementById('shared-banner-text');
+  banner.style.display = 'flex';
+  bannerText.textContent = 'Loading shared session...';
+  document.getElementById('messages').innerHTML = '';
+  try {
+    const res = await fetch(API_URL() + '/shared/' + encodeURIComponent(token));
+    if (!res.ok) {
+      bannerText.textContent = 'This share link is invalid or has been revoked.';
+      return;
+    }
+    const data = await res.json();
+    history = data.messages;
+    bannerText.textContent = `Read-only shared session: "${data.label || '(no label)'}" - ${data.turns} turns - last updated ${data.updated_at}`;
+    renderHistory(data.messages);
+  } catch (e) {
+    bannerText.textContent = 'Could not load the shared session: ' + e.message;
+  }
+}
+
+function startOwnSession() {
+  location.hash = '';
+  location.reload();
+}
+
+// opened from a share link? switch to read-only mode
+const _shareMatch = location.hash.match(/share=([A-Za-z0-9_-]+)/);
+if (_shareMatch) openSharedView(_shareMatch[1]);

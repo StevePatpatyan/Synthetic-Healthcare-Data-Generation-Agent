@@ -2,7 +2,10 @@
 api.py  -  FastAPI backend for the cVAE Synthetic Patient Generator
 ==========================================================================
 Run with:
-    uvicorn api:app --reload --port 8000
+    uvicorn api:app --port 8000
+    Then open http://localhost:8000/ in a browser (the API also serves the UI).
+    Sessions are saved to data/sessions.json (override: CVAE_SESSIONS_FILE).
+    Avoid --reload in production, as it restarts the server whenever files change.
 
 (Don't forget to export Anthropic API Key or use .env file to load it within the code.)
 
@@ -20,8 +23,6 @@ Also expects the scaler objects inside the pickle:
 import os
 import json
 import pickle
-import uuid
-from datetime import datetime
 import numpy as np
 import pandas as pd
 import torch
@@ -30,16 +31,24 @@ import anthropic
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from typing import Optional
+
+# session persistence, sharing and CSV export live in session_store.py
+from session_store import (
+    SESSIONS, SESSIONS_FILE, save_sessions, get_or_create_session,
+    short_id, now, build_router,
+)
+
 
 # -- Config ---------------------------------------------------------------------
 SAVE_DIR = os.environ.get("CVAE_SAVE_DIR", "model_artifacts")
 DEVICE   = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-# -- Session store (in-memory) -------------------------------------------------
-# { session_id: { "messages": [...], "created_at": str, "updated_at": str, "label": str } }
-SESSIONS: dict = {}
+# -- Sessions -------------------------------------------------------------------
+# stored in session_store.py and loaded from disk at startup, saved after changes
+UI_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent_ui.html")
 
 # -- Model definition (matches training code exactly) -----------------------
 
@@ -192,6 +201,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+from fastapi.staticfiles import StaticFiles
+
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
 # -- Tool definitions for Claude -----------------------------------------------
 
 TOOLS = [
@@ -312,33 +326,13 @@ For queries about available options (care units, diagnoses, comorbidities), use 
 Note: All data is synthetic and for research/testing only. Never claim it represents real patients."""
 
 
-def _now() -> str:
-    return datetime.now().strftime("%Y-%m-%d %H:%M UTC")
-
-
-def _short_id(session_id: str) -> str:
-    """Return last 8 chars of UUID for easy human reference."""
-    return session_id[-8:].upper()
-
-
 @app.post("/chat")
 async def chat(req: ChatRequest):
     client = anthropic.Anthropic()
     system = req.system or SYSTEM_PROMPT
 
     # resolve or create session
-    if req.session_id and req.session_id in SESSIONS:
-        session = SESSIONS[req.session_id]
-        session_id = req.session_id
-    else:
-        session_id = str(uuid.uuid4())
-        session = {
-            "messages":   [],
-            "created_at": _now(),
-            "updated_at": _now(),
-            "label":      None,
-        }
-        SESSIONS[session_id] = session
+    session_id, session = get_or_create_session(req.session_id)
 
     # auto-label from first user message (first 60 chars)
     if session["label"] is None:
@@ -346,46 +340,57 @@ async def chat(req: ChatRequest):
 
     # append new user message to stored history
     messages = session["messages"]
+    turn_start = len(messages)       # so a failed turn can be rolled back
     messages.append({"role": "user", "content": req.message})
 
-    # agentic loop - handle tool use
-    while True:
-        response = client.messages.create(
-            model      = "claude-sonnet-4-20250514",
-            max_tokens = 2048,
-            system     = system,
-            tools      = TOOLS,
-            messages   = messages,
-        )
+    # agentic loop handle tool use
+    # if anything fails mid-turn, roll the
+    # session back so a half-finished turn 
+    # (e.g. a tool_use with notool_result) is never saved, which would break every later message
+    try:
+        while True:
+            response = client.messages.create(
+                model      = "claude-sonnet-4-20250514",
+                max_tokens = 2048,
+                system     = system,
+                tools      = TOOLS,
+                messages   = messages,
+            )
 
-        # serialize assistant content (Pydantic objects to plain dicts for storage)
-        assistant_content = [
-            block.model_dump() if hasattr(block, "model_dump") else block
-            for block in response.content
-        ]
-        messages.append({"role": "assistant", "content": assistant_content})
+            # serialize assistant content (Pydantic objects -> plain dicts for storage)
+            assistant_content = [
+                block.model_dump() if hasattr(block, "model_dump") else block
+                for block in response.content
+            ]
+            messages.append({"role": "assistant", "content": assistant_content})
 
-        if response.stop_reason == "end_turn":
-            break
+            if response.stop_reason == "end_turn":
+                break
 
-        if response.stop_reason == "tool_use":
-            tool_results = []
-            for block in response.content:
-                if block.type == "tool_use":
-                    print(f"Calling {block.name} with inputs {block.input}")
-                    result = process_tool_call(block.name, block.input)
-                    tool_results.append({
-                        "type":        "tool_result",
-                        "tool_use_id": block.id,
-                        "content":     result,
-                    })
-            messages.append({"role": "user", "content": tool_results})
-        else:
-            break
+            if response.stop_reason == "tool_use":
+                tool_results = []
+                for block in response.content:
+                    if block.type == "tool_use":
+                        result = process_tool_call(block.name, block.input)
+                        tool_results.append({
+                            "type":        "tool_result",
+                            "tool_use_id": block.id,
+                            "content":     result,
+                        })
+                messages.append({"role": "user", "content": tool_results})
+            else:
+                break
+    except Exception as e:
+         print(f"[chat] turn failed, rolling back: {e!r}")
+         del messages[turn_start:]
+         if not messages:                       # brand new session so nothing kept
+             SESSIONS.pop(session_id, None)
+         raise HTTPException(502, f"The model call failed and this message was not saved ({type(e).__name__}). Please try again.")
 
-    # keep updated history and timestamp
+    # persist updated history and timestamp (in memory, then to disk)
     session["messages"]   = messages
-    session["updated_at"] = _now()
+    session["updated_at"] = now()
+    save_sessions()
 
     # extract final text
     final_text = ""
@@ -396,64 +401,24 @@ async def chat(req: ChatRequest):
     return {
         "response":   final_text,
         "session_id": session_id,
-        "short_id":   _short_id(session_id),
+        "short_id":   short_id(session_id),
     }
 
 
-# -- Session management endpoints ----------------------------------------------
+# -- Session endpoints (list / restore / delete / rename / share / CSV) ---------
 
-@app.get("/sessions")
-async def list_sessions():
-    """Return all active sessions as a summary list."""
-    return {
-        "sessions": [
-            {
-                "session_id": sid,
-                "short_id":   _short_id(sid),
-                "label":      data["label"] or "(no label)",
-                "created_at": data["created_at"],
-                "updated_at": data["updated_at"],
-                "turns":      sum(1 for m in data["messages"] if m["role"] == "user"),
-            }
-            for sid, data in SESSIONS.items()
-        ]
-    }
+# implemented in session_store.py
+# FEATURE_COLS sets the CSV lab columns
+app.include_router(build_router(FEATURE_COLS))
 
-
-@app.get("/sessions/{session_id}")
-async def get_session(session_id: str):
-    """Restore a session by ID - returns full message history."""
-    if session_id not in SESSIONS:
-        raise HTTPException(404, f"Session '{session_id}' not found.")
-    data = SESSIONS[session_id]
-    return {
-        "session_id": session_id,
-        "short_id":   _short_id(session_id),
-        "label":      data["label"],
-        "created_at": data["created_at"],
-        "updated_at": data["updated_at"],
-        "turns":      sum(1 for m in data["messages"] if m["role"] == "user"),
-        "messages":   data["messages"],
-    }
-
-
-@app.delete("/sessions/{session_id}")
-async def delete_session(session_id: str):
-    """Delete a session."""
-    if session_id not in SESSIONS:
-        raise HTTPException(404, f"Session '{session_id}' not found.")
-    del SESSIONS[session_id]
-    return {"deleted": session_id}
-
-
-@app.patch("/sessions/{session_id}/label")
-async def rename_session(session_id: str, label: str):
-    """Rename a session label."""
-    if session_id not in SESSIONS:
-        raise HTTPException(404, f"Session '{session_id}' not found.")
-    SESSIONS[session_id]["label"] = label
-    return {"session_id": session_id, "label": label}
-
+# -- serve the chat UI ----------------------------------------------------------
+# opening http://<host>:8000/ serves agent_ui.html from the same origin as the API,
+# which is what makes shared links (http://<host>:8000/#share=TOKEN) work for other people
+@app.get("/", include_in_schema=False)
+async def serve_ui():
+    if not os.path.exists(UI_FILE):
+        raise HTTPException(404, "agent_ui.html was not found next to api.py")
+    return FileResponse(UI_FILE)
 
 # -- Direct generation endpoint (no LLM) --------------------------------------
 
@@ -500,4 +465,10 @@ async def options():
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "device": str(DEVICE), "model_loaded": model is not None}
+    return {
+        "status":        "ok",
+        "device":        str(DEVICE),
+        "model_loaded":  model is not None,
+        "sessions":      len(SESSIONS),
+        "sessions_file": os.path.abspath(SESSIONS_FILE),
+    }
