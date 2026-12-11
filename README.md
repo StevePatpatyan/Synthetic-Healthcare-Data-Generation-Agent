@@ -15,3 +15,7 @@ No explicit license stated at the moment.
 Data and Legal Limitations
 •	The model is trained on MIMIC-III, which is credentialed data. The trained weights cannot be openly distributed, limiting the system’s shareability.
 •	The system generates de-identified synthetic data but has not been formally evaluated for re-identification risk or clinical safety.
+
+
+<img width="680" height="282" alt="image" src="https://github.com/user-attachments/assets/cd04ffa0-e160-4a57-9fa2-ce14ec14bc6c" />
+
